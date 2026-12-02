@@ -12,7 +12,8 @@ type Section = 'overview' | 'registration' | 'attendance' | 'courses' | 'guest-l
 type GuestSortKey = 'guestId' | 'lastName' | 'firstName' | 'registeredAt' | 'firstVisitAt' | 'lastVisitAt' | 'courses' | 'activeMembership';
 type AnalysisSortKey = 'name' | 'source' | 'attendedCount' | 'firstVisit' | 'lastVisit' | 'ticketCount' | 'passCount' | 'paidTotal' | 'status';
 const isPassPurchase = (purchase: GuestPurchase) => /bérlet/i.test(purchase.name) && purchase.sessionCount > 1 && !/magánóra/i.test(purchase.name);
-const isCountedPassPurchase = (purchase: GuestPurchase) => isPassPurchase(purchase) && (purchase.listPrice > 0 || purchase.paidPrice > 0);
+const isFreePassPurchase = (purchase: GuestPurchase) => purchase.paidPrice <= 0 && (purchase.listPrice <= 0 || purchase.discount >= purchase.listPrice);
+const isCountedPassPurchase = (purchase: GuestPurchase) => isPassPurchase(purchase) && !isFreePassPurchase(purchase);
 const isTicketPurchase = (purchase: GuestPurchase) => purchase.category === 'ticket' && !/magánóra/i.test(purchase.name);
 const isWorkshopVisit = (visit: GuestVisit) => /work\s?shop/i.test(`${visit.courseName} ${visit.className}`);
 const passSize = (purchase: GuestPurchase) => /10\s*alkalmas/i.test(purchase.name) || purchase.sessionCount === 10 ? 10 : /5\s*alkalmas/i.test(purchase.name) || purchase.sessionCount === 5 ? 5 : 0;
@@ -31,7 +32,7 @@ const friendPassPrice = (purchase: GuestPurchase) => {
 };
 const passCategoryPrice = (purchase: GuestPurchase) => friendPassPrice(purchase) ? purchase.paidPrice : purchase.listPrice > 0 ? purchase.listPrice : purchase.paidPrice;
 const passPriceCategory = (purchase: GuestPurchase) => {
-  if (purchase.listPrice <= 0 && purchase.paidPrice <= 0) return 'free';
+  if (isFreePassPurchase(purchase)) return 'free';
   const friendCategory = friendPassPrice(purchase);
   if (friendCategory) return friendCategory;
   const size = passSize(purchase);
@@ -161,13 +162,25 @@ export function GuestsPage() {
   const excludedGuestIds = useMemo(() => new Set([...(excludeFamily ? familyIds : []), ...(excludeInfluencers ? influencerIds : [])]), [excludeFamily, excludeInfluencers, familyIds, influencerIds]);
   const visibleGuests = useMemo(() => guests.filter(guest => !excludedGuestIds.has(guest.guestId)), [guests, excludedGuestIds]);
   const latestMonth = useMemo(() => guests.map(g => g.registeredAt?.slice(0, 7)).filter((v): v is string => Boolean(v)).sort().at(-1) || '', [guests]);
-  const latestCompleteActivityImport = [...activityImports].filter(item => {
-    const start = item.periodStart.match(/^(\d{4})-(\d{2})-01$/);
-    if (!start) return false;
-    const lastDay = new Date(Date.UTC(Number(start[1]), Number(start[2]), 0)).getUTCDate();
-    return item.periodEnd === `${start[1]}-${start[2]}-${String(lastDay).padStart(2, '0')}`;
-  }).sort((a, b) => b.periodEnd.localeCompare(a.periodEnd))[0];
-  const analysisAsOfDate = latestCompleteActivityImport?.periodEnd || new Date().toISOString().slice(0, 10);
+  const latestCompleteActivityImport = activityImports.flatMap(item => {
+    if (!/^\d{4}-\d{2}-\d{2}$/.test(item.periodStart) || !/^\d{4}-\d{2}-\d{2}$/.test(item.periodEnd)) return [];
+    const [startYear, startMonth] = item.periodStart.split('-').map(Number);
+    const [endYear, endMonth] = item.periodEnd.split('-').map(Number);
+    if (item.periodStart > item.periodEnd) return [];
+    let latestCompleteMonth = '';
+    let year = startYear;
+    let month = startMonth;
+    while (year < endYear || (year === endYear && month <= endMonth)) {
+      const monthStart = `${year}-${String(month).padStart(2, '0')}-01`;
+      const lastDay = new Date(Date.UTC(year, month, 0)).getUTCDate();
+      const monthEnd = `${year}-${String(month).padStart(2, '0')}-${String(lastDay).padStart(2, '0')}`;
+      if (item.periodStart <= monthStart && item.periodEnd >= monthEnd) latestCompleteMonth = monthEnd;
+      month++;
+      if (month === 13) { month = 1; year++; }
+    }
+    return latestCompleteMonth ? [{ ...item, completeMonthEnd: latestCompleteMonth }] : [];
+  }).sort((a, b) => b.completeMonthEnd.localeCompare(a.completeMonthEnd))[0];
+  const analysisAsOfDate = latestCompleteActivityImport?.completeMonthEnd || new Date().toISOString().slice(0, 10);
   const analysisAsOfMs = new Date(analysisAsOfDate + 'T00:00:00Z').getTime();
   useEffect(() => {
     if (!latestMonth || comparisonDefaultsReady) return;
@@ -524,13 +537,13 @@ export function GuestsPage() {
       {error && <p className="errorText">{error}</p>}{message && <p className="guestSuccess">{message}</p>}
     </section>
 
-    {section === 'import' && <><section className="panel guestImportGuide"><div className="panelHead"><div><h3>Importálási útmutató</h3><p className="panelSub">A vendég ID kapcsolja össze a listát az óra- és vásárlási adatokkal.</p></div><div className="latestImportBadge"><span>Legutóbbi teljes hónap</span><strong>{latestCompleteActivityImport ? `${monthName(latestCompleteActivityImport.periodStart.slice(0, 7))} · ${latestCompleteActivityImport.periodStart} – ${latestCompleteActivityImport.periodEnd}` : 'Még nincs teljes hónap rögzítve'}</strong></div></div><div className="guestImportRules"><div><strong>Vendéglista</strong><span>Mindig a teljes listát töltsd fel, ne csak az új vendégeket. Így a meglévő ID-k adatai is frissülnek.</span></div><div><strong>Óralátogatás és vásárlás</strong><span>Elég az új havi exportokat feltölteni. A korábban betöltött hónap újrafeltöltése biztonságos, nem duplikálja az alkalmakat és vásárlásokat.</span></div></div><p className="panelSub guestFilenameHint">A teljes hónap jelzéshez a fájlnév tartalmazza a riport kezdetét és végét, például: 2026-10-01-2026-10-31.</p></section>
+    {section === 'import' && <><section className="panel guestImportGuide"><div className="panelHead"><div><h3>Importálási útmutató</h3><p className="panelSub">A vendég ID kapcsolja össze a listát az óra- és vásárlási adatokkal.</p></div><div className="latestImportBadge"><span>Legutóbbi teljes hónap</span><strong>{latestCompleteActivityImport ? `${monthName(latestCompleteActivityImport.completeMonthEnd.slice(0, 7))} · ${latestCompleteActivityImport.completeMonthEnd.slice(0, 7)}-01 – ${latestCompleteActivityImport.completeMonthEnd}` : 'Még nincs teljes hónap rögzítve'}</strong></div></div><div className="guestImportRules"><div><strong>Vendéglista</strong><span>Mindig a teljes listát töltsd fel, ne csak az új vendégeket. Így a meglévő ID-k adatai is frissülnek.</span></div><div><strong>Óralátogatás és vásárlás</strong><span>Elég az új havi exportokat feltölteni. A korábban betöltött hónap újrafeltöltése biztonságos, nem duplikálja az alkalmakat és vásárlásokat.</span></div></div><p className="panelSub guestFilenameHint">A teljes hónap jelzéshez a fájlnév tartalmazza a riport kezdetét és végét, például: 2026-10-01-2026-10-31.</p></section>
 
       <div className="guestImportGrid"><section className="panel guestImport"><div className="panelHead"><div><h3>Vendéglista import</h3><p className="panelSub">Azonosító alapján létrehozza vagy frissíti a vendégadatokat.</p></div><FileUp size={22}/></div>
       <label className={`guestDrop ${busy ? 'disabled' : ''}`}><input type="file" accept=".xlsx,.xls" disabled={busy} onChange={e => { void importFile(e.target.files?.[0]); e.currentTarget.value = ''; }}/><FileUp size={30}/><strong>{busy ? 'Beolvasás és mentés…' : 'Vendéglista Excel kiválasztása'}</strong><span>.xlsx vagy .xls · az első munkalap vendégazonosítója alapján frissít.</span></label>
       <p className="infoBox">A fájlban elérhető vendégadatokat menti. Ha a fájlból hiányzik a regisztrációs vagy látogatási dátum, a korábban mentett érték megmarad. A kitöltött forrás frissül, az üres forrás nem törli a korábbi adatot.</p>
-    </section><section className="panel guestImport"><div className="panelHead"><div><h3>Óralátogatás és vásárlás import</h3><p className="panelSub">A két munkalapot a vendég ID és óraidőpont alapján összekapcsolja.</p></div><FileUp size={22}/></div>
-      <label className={`guestDrop ${activityBusy ? 'disabled' : ''}`}><input type="file" accept=".xlsx,.xls" disabled={activityBusy} onChange={e => { void importActivityFile(e.target.files?.[0]); e.currentTarget.value = ''; }}/><FileUp size={30}/><strong>{activityBusy ? 'Órák és vásárlások feldolgozása…' : 'Óralátogatási Excel kiválasztása'}</strong><span>Az „Óralátogatások” és „Bejelentkezések” munkalap szükséges.</span></label>
+    </section><section className="panel guestImport"><div className="panelHead"><div><h3>Óralátogatás és vásárlás import</h3><p className="panelSub">Az új „Részvételek” lapot vagy a régi „Óralátogatások” és „Bejelentkezések” lapokat a vendég ID és óraidőpont alapján dolgozza fel.</p></div><FileUp size={22}/></div>
+      <label className={`guestDrop ${activityBusy ? 'disabled' : ''}`}><input type="file" accept=".xlsx,.xls" disabled={activityBusy} onChange={e => { void importActivityFile(e.target.files?.[0]); e.currentTarget.value = ''; }}/><FileUp size={30}/><strong>{activityBusy ? 'Órák és vásárlások feldolgozása…' : 'Óralátogatási Excel kiválasztása'}</strong><span>Új formátum: „Részvételek” munkalap. Régi formátum: „Óralátogatások” és „Bejelentkezések” munkalap.</span></label>
       <p className="infoBox">Az órák, részvétel, oktató, kurzus, órabevétel, tartozásjelzés, jegy- és bérletvásárlások, valamint a „Honnan hallottál rólunk?” értéke kerül mentésre. Az e-mailt, címet és megjegyzést nem importálja. Ha a vendéglista még nincs feltöltve, az óraimport akkor is létrehozza az ID-rekordokat; a későbbi vendéglista-import kitölti hozzá a neveket és regisztrációs adatokat. Ugyanaz a fájl ismét feltölthető: az órák és vásárlások nem sokszorozódnak.</p>
     </section></div>
       <section className="panel guestSegmentManager"><div className="panelHead"><div><h3>Család- és influencerlisták</h3><p className="panelSub">Az ID-k automatikusan bekerülnek a megfelelő statisztikákba. A külön kapcsolókkal az összes kimutatásból kizárhatod vagy visszateheted őket.</p></div></div>
